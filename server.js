@@ -16,11 +16,6 @@ import financeCompanyRoutes from './routes/financeCompanies.js';
 import vehicleSaleRoutes from './routes/vehicleSales.js';
 import purchaseInvoiceRoutes from './routes/purchaseInvoices.js';
 
-if (!process.env.JWT_SECRET) {
-  console.error('JWT_SECRET is not set. Copy .env.example to .env first.');
-  if (process.env.NODE_ENV !== 'production') process.exit(1);
-}
-
 const app = express();
 app.use(helmet());
 app.use(cors({ origin: process.env.CLIENT_URL || 'http://localhost:5173' }));
@@ -41,37 +36,30 @@ app.use('/api/vehicle-sales', vehicleSaleRoutes);
 app.use('/api/purchase-invoices', purchaseInvoiceRoutes);
 
 app.use((req, res) => {
-  if (!req.path.startsWith('/api'))
-    return res.status(404).json({ message: `No API route for ${req.method} ${req.path}. Frontend runs on :5173` });
   res.status(404).json({ message: 'Route not found' });
 });
 app.use((err, req, res, next) => {
   if (err.name === 'ValidationError') return res.status(400).json({ message: err.message });
   if (err.name === 'CastError') return res.status(400).json({ message: 'Invalid id' });
   if (err.code === 11000) return res.status(409).json({ message: 'Duplicate value' });
-  if (!err.status) console.error(err);
+  console.error(err);
   res.status(err.status || 500).json({ message: err.status ? err.message : 'Server error' });
 });
 
-// Vercel serverless: export app directly (no listen)
-let dbConnected = false;
-const ensureDB = async () => {
-  if (!dbConnected) {
-    await connectDB();
-    dbConnected = true;
-  }
-};
-
-// Wrap app to lazily connect DB on first request
+// Vercel: lazy DB connect, export handler
+let dbReady = false;
 const handler = async (req, res) => {
-  await ensureDB();
+  if (!dbReady) {
+    await connectDB();
+    dbReady = true;
+  }
   app(req, res);
 };
 
 export default handler;
 
-// Local dev
-if (process.env.NODE_ENV !== 'production') {
+// Local dev only
+if (!process.env.VERCEL) {
   const port = process.env.PORT || 5000;
   connectDB()
     .then(() => app.listen(port, () => console.log(`API running on :${port}`)))
