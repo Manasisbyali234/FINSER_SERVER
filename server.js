@@ -18,11 +18,16 @@ import purchaseInvoiceRoutes from './routes/purchaseInvoices.js';
 
 const app = express();
 app.use(helmet());
-app.use(cors({ origin: process.env.CLIENT_URL || 'http://localhost:5173' }));
+const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173').split(',').map(o => o.trim());
+app.use(cors({
+  origin: (origin, cb) => cb(null, !origin || allowedOrigins.includes(origin)),
+  credentials: true,
+}));
+app.options('*', cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(morgan('dev'));
 
-app.get('/api/health', (req, res) => res.json({ ok: true }));
+app.get('/api/health', (req, res) => res.json({ ok: true, url: req.url, path: req.path, method: req.method }));
 app.use('/api/auth', authRoutes);
 app.use('/api/dealers', dealerRoutes);
 app.use('/api/customers', customerRoutes);
@@ -43,15 +48,20 @@ app.use((err, req, res, next) => {
   if (err.name === 'CastError') return res.status(400).json({ message: 'Invalid id' });
   if (err.code === 11000) return res.status(409).json({ message: 'Duplicate value' });
   console.error(err);
-  res.status(err.status || 500).json({ message: err.status ? err.message : 'Server error' });
+  res.status(err.status || 500).json({ message: err.status ? err.message : 'Server error', _err: err.message });
 });
 
 // Vercel: lazy DB connect, export handler
 let dbReady = false;
 const handler = async (req, res) => {
-  if (!dbReady) {
-    await connectDB();
-    dbReady = true;
+  try {
+    if (!dbReady) {
+      await connectDB();
+      dbReady = true;
+    }
+  } catch (e) {
+    console.error('DB connect failed', e.message);
+    return res.status(503).json({ message: 'Database unavailable', error: e.message });
   }
   app(req, res);
 };
