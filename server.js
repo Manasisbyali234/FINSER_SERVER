@@ -18,7 +18,7 @@ import purchaseInvoiceRoutes from './routes/purchaseInvoices.js';
 
 if (!process.env.JWT_SECRET) {
   console.error('JWT_SECRET is not set. Copy .env.example to .env first.');
-  process.exit(1);
+  if (process.env.NODE_ENV !== 'production') process.exit(1);
 }
 
 const app = express();
@@ -53,10 +53,27 @@ app.use((err, req, res, next) => {
   res.status(err.status || 500).json({ message: err.status ? err.message : 'Server error' });
 });
 
-const port = process.env.PORT || 5000;
-connectDB()
-  .then(() => app.listen(port, () => console.log(`API running on :${port}`)))
-  .catch((e) => {
-    console.error('DB connection failed', e.message);
-    process.exit(1);
-  });
+// Vercel serverless: export app directly (no listen)
+let dbConnected = false;
+const ensureDB = async () => {
+  if (!dbConnected) {
+    await connectDB();
+    dbConnected = true;
+  }
+};
+
+// Wrap app to lazily connect DB on first request
+const handler = async (req, res) => {
+  await ensureDB();
+  app(req, res);
+};
+
+export default handler;
+
+// Local dev
+if (process.env.NODE_ENV !== 'production') {
+  const port = process.env.PORT || 5000;
+  connectDB()
+    .then(() => app.listen(port, () => console.log(`API running on :${port}`)))
+    .catch((e) => { console.error('DB connection failed', e.message); process.exit(1); });
+}
