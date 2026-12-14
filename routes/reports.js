@@ -3,6 +3,10 @@ import Loan from '../models/Loan.js';
 import Payment from '../models/Payment.js';
 import Expense from '../models/Expense.js';
 import Customer from '../models/Customer.js';
+import VehicleSale from '../models/VehicleSale.js';
+import Dealer from '../models/Dealer.js';
+import FinanceCompany from '../models/FinanceCompany.js';
+import PurchaseInvoice from '../models/PurchaseInvoice.js';
 import { protect, allow } from '../middleware/auth.js';
 import { asyncHandler, HttpError } from '../utils/helpers.js';
 import { round, penaltyDue, outstandingPrincipal } from '../utils/emi.js';
@@ -328,6 +332,218 @@ router.get(
     });
   })
 );
+
+// ── Dealer & Vehicle Finance Reports ─────────────────────────────────────────
+
+// Report 1 & 2: Dealer-wise ledger summary + outstanding
+router.get('/dealer-ledger-summary', asyncHandler(async (req, res) => {
+  const { from, to } = dateRange(req.query);
+  const dealerFilter = req.query.dealer ? { _id: req.query.dealer } : {};
+  const dealers = await Dealer.find(dealerFilter).sort('name');
+
+  const saleFilter = { invoiceDate: { $gte: from, $lte: to } };
+  if (req.query.dealer) saleFilter.dealer = req.query.dealer;
+  const sales = await VehicleSale.find(saleFilter);
+
+  const map = {};
+  for (const d of dealers) {
+    map[String(d._id)] = {
+      dealerId: d._id, dealerName: d.name, dealerCode: d.code,
+      openingBalance: d.openingBalance || 0,
+      totalSales: 0, totalDownPayment: 0, totalFinanceReceived: 0,
+      totalDebit: 0, totalCredit: 0, financePending: 0, closingBalance: d.openingBalance || 0,
+    };
+  }
+
+  for (const s of sales) {
+    const key = String(s.dealer);
+    if (!map[key]) continue;
+    const r = map[key];
+    r.totalSales += s.totalInvoiceAmount || 0;
+    r.totalDownPayment += s.downPayment || 0;
+    r.totalFinanceReceived += s.financeReceivedTotal || 0;
+    r.financePending += Math.max(0, (s.financeApprovedAmount || 0) - (s.financeReceivedTotal || 0));
+  }
+
+  for (const r of Object.values(map)) {
+    r.totalDebit = r.totalSales;
+    r.totalCredit = r.totalDownPayment + r.totalFinanceReceived;
+    r.closingBalance = r.openingBalance + r.totalDebit - r.totalCredit;
+    r.totalReceived = r.totalDownPayment + r.totalFinanceReceived;
+    r.outstanding = Math.max(0, r.totalSales - r.totalReceived);
+  }
+
+  res.json(Object.values(map));
+}));
+
+// Report 3: Vehicle Sales Report
+router.get('/vehicle-sales', asyncHandler(async (req, res) => {
+  const { from, to } = dateRange(req.query);
+  const filter = { invoiceDate: { $gte: from, $lte: to } };
+  if (req.query.dealer) filter.dealer = req.query.dealer;
+  if (req.query.financeCompany) filter.financeCompany = req.query.financeCompany;
+  if (req.query.status) filter.status = req.query.status;
+  if (req.query.brand) filter.brand = new RegExp(req.query.brand, 'i');
+  if (req.query.q) {
+    const re = new RegExp(req.query.q, 'i');
+    filter.$or = [{ customerName: re }, { invoiceNo: re }, { regNo: re }];
+  }
+  const sales = await VehicleSale.find(filter)
+    .populate('dealer', 'name code')
+    .populate('financeCompany', 'name')
+    .sort('-invoiceDate')
+    .limit(1000);
+  res.json(sales);
+}));
+
+// Report 4: Finance Company-wise summary
+router.get('/finance-company-summary', asyncHandler(async (req, res) => {
+  const { from, to } = dateRange(req.query);
+  const fcs = await FinanceCompany.find({}).sort('name');
+  const saleFilter = { invoiceDate: { $gte: from, $lte: to }, financeCompany: { $ne: null } };
+  if (req.query.financeCompany) saleFilter.financeCompany = req.query.financeCompany;
+  const sales = await VehicleSale.find(saleFilter);
+
+  const map = {};
+  for (const fc of fcs) {
+    map[String(fc._id)] = {
+      fcId: fc._id, name: fc.name, code: fc.code,
+      totalApplications: 0, totalApproved: 0, approvedAmount: 0,
+      receivedAmount: 0, pendingAmount: 0,
+    };
+  }
+
+  for (const s of sales) {
+    const key = String(s.financeCompany);
+    if (!map[key]) continue;
+    const r = map[key];
+    r.totalApplications++;
+    if ((s.financeApprovedAmount || 0) > 0) r.totalApproved++;
+    r.approvedAmount += s.financeApprovedAmount || 0;
+    r.receivedAmount += s.financeReceivedTotal || 0;
+    r.pendingAmount += Math.max(0, (s.financeApprovedAmount || 0) - (s.financeReceivedTotal || 0));
+  }
+
+  res.json(Object.values(map).filter((r) => r.totalApplications > 0));
+}));
+
+// Report 5: Finance Pending Report
+router.get('/finance-pending', asyncHandler(async (req, res) => {
+  const { from, to } = dateRange(req.query);
+  const filter = {
+    invoiceDate: { $gte: from, $lte: to },
+    financeApprovedAmount: { $gt: 0 },
+  };
+  if (req.query.dealer) filter.dealer = req.query.dealer;
+  if (req.query.financeCompany) filter.financeCompany = req.query.financeCompany;
+
+  const sales = await VehicleSale.find(filter)
+    .populate('dealer', 'name')
+    .populate('financeCompany', 'name')
+    .sort('-invoiceDate');
+
+  const pending = sales
+    .filter((s) => (s.financeApprovedAmount || 0) > (s.financeReceivedTotal || 0))
+    .map((s) => ({
+      dealerName: s.dealer?.name,
+      customerName: s.customerName,
+      vehicle: `${s.brand || ''} ${s.model || ''}`.trim() || s.vehicleType,
+      financeCompany: s.financeCompany?.name,
+      invoiceNo: s.invoiceNo || s.saleNo,
+      loanNo: s.loanAccountNo || s.financeAppNo || '-',
+      approvedAmount: s.financeApprovedAmount,
+      receivedAmount: s.financeReceivedTotal,
+      pendingAmount: Math.max(0, s.financeApprovedAmount - s.financeReceivedTotal),
+      invoiceDate: s.invoiceDate,
+      status: s.status,
+      saleId: s._id,
+    }));
+
+  res.json(pending);
+}));
+
+// Report 6: Finance Disbursement (all finance payments)
+router.get('/finance-disbursements', asyncHandler(async (req, res) => {
+  const { from, to } = dateRange(req.query);
+  const filter = {};
+  if (req.query.dealer) filter.dealer = req.query.dealer;
+  if (req.query.financeCompany) filter.financeCompany = req.query.financeCompany;
+
+  const sales = await VehicleSale.find(filter)
+    .populate('dealer', 'name')
+    .populate('financeCompany', 'name');
+
+  const rows = [];
+  for (const s of sales) {
+    for (const fp of s.financePayments) {
+      const d = new Date(fp.paymentDate);
+      if (d < from || d > to) continue;
+      rows.push({
+        paymentDate: fp.paymentDate,
+        financeCompany: s.financeCompany?.name,
+        dealer: s.dealer?.name,
+        customer: s.customerName,
+        invoiceNo: s.invoiceNo || s.saleNo,
+        txnId: fp.txnId,
+        reference: fp.reference,
+        mode: fp.mode,
+        amount: fp.amount,
+        saleId: s._id,
+      });
+    }
+  }
+  rows.sort((a, b) => new Date(b.paymentDate) - new Date(a.paymentDate));
+  res.json(rows);
+}));
+
+// Report 8: Monthly Dealer Sales
+router.get('/monthly-dealer-sales', asyncHandler(async (req, res) => {
+  const { from, to } = dateRange(req.query);
+  const filter = { invoiceDate: { $gte: from, $lte: to } };
+  if (req.query.dealer) filter.dealer = req.query.dealer;
+
+  const sales = await VehicleSale.find(filter).populate('dealer', 'name code');
+
+  const map = {};
+  for (const s of sales) {
+    const month = new Date(s.invoiceDate).toISOString().slice(0, 7);
+    const dealerKey = `${month}__${s.dealer?._id}`;
+    if (!map[dealerKey]) {
+      map[dealerKey] = {
+        month, dealerName: s.dealer?.name, dealerCode: s.dealer?.code,
+        count: 0, invoiceValue: 0, customerCollections: 0, financeCollections: 0, outstanding: 0,
+      };
+    }
+    const r = map[dealerKey];
+    r.count++;
+    r.invoiceValue += s.totalInvoiceAmount || 0;
+    r.customerCollections += s.downPayment || 0;
+    r.financeCollections += s.financeReceivedTotal || 0;
+    r.outstanding += Math.max(0, (s.totalInvoiceAmount || 0) - (s.downPayment || 0) - (s.financeReceivedTotal || 0));
+  }
+
+  res.json(Object.values(map).sort((a, b) => a.month.localeCompare(b.month) || a.dealerName?.localeCompare(b.dealerName)));
+}));
+
+// ── Purchase Invoice Report ───────────────────────────────────────────────────
+router.get('/purchase-invoices', asyncHandler(async (req, res) => {
+  const { from, to } = dateRange(req.query);
+  const filter = { billDate: { $gte: from, $lte: to } };
+  if (req.query.contact) filter.contactName = new RegExp(req.query.contact, 'i');
+  if (req.query.status) filter.status = req.query.status;
+  const rows = await PurchaseInvoice.find(filter).sort('-billDate').limit(1000);
+  const totals = rows.reduce((acc, r) => {
+    acc.taxable += r.totalTaxable || 0;
+    acc.igst += r.totalIgst || 0;
+    acc.cgst += r.totalCgst || 0;
+    acc.sgst += r.totalSgst || 0;
+    acc.gst += r.totalGst || 0;
+    acc.itc += r.eligibleItc || 0;
+    acc.payable += r.totalPayable || 0;
+    return acc;
+  }, { taxable: 0, igst: 0, cgst: 0, sgst: 0, gst: 0, itc: 0, payable: 0 });
+  res.json({ rows, totals });
+}));
 
 export default router;
 

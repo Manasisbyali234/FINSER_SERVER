@@ -1,0 +1,9 @@
+MongoDB connected
+API running on :5000
+[0mGET /api/health [32m200[0m 2.269 ms - 11[0m
+[0mGET /api/vehicle-sales/summary/dashboard [33m401[0m 0.587 ms - 31[0m
+[0mGET /api/finance-companies [33m401[0m 0.644 ms - 31[0m
+[0mGET /api/vehicle-sales [33m401[0m 0.285 ms - 31[0m
+[0mGET /api/vehicle-sales/summary/dashboard [33m401[0m 0.722 ms - 31[0m
+[0mGET /api/finance-companies [33m401[0m 0.200 ms - 31[0m
+[0mGET /api/vehicle-sales [33m401[0m 0.257 ms - 31[0m
